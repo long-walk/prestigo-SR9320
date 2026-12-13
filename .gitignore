@@ -1,0 +1,13 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+
+# Reverse-engineering material — vendor binaries, USB/network captures,
+# flash dumps and device backups. Kept on disk, never committed.
+/reverse-engineering/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
