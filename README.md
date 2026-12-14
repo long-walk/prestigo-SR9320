@@ -1,4 +1,7 @@
-# Philips Prestigo SRT9320 — reader
+![Philips Prestigo SRT9320/10](./docs/philips_prestigo_400.jpg)
+
+
+# Philips Prestigo SRT9320/10 — reader
 
 One Python file, `philips_prestigo_srt9320.py`, that reads a Philips Prestigo SRT9320 universal
 remote over USB and tells you what is stored in it: the device pages, their buttons, the activities
