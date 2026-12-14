@@ -32,8 +32,10 @@ which writes a region-0 file back and is the only option that can.
                                             one command that writes (operation 2, type 2,
                                             the shape captured from the vendor software on
                                             2026-12-13). Gated: the file must be exactly
-                                            region 0's size, a fresh rollback read must
-                                            succeed first, and the word UPLOAD must be typed
+                                            region 0's size, the remote must answer the
+                                            vendor's arming reads in its normal mode, a
+                                            fresh rollback read must succeed, and the word
+                                            UPLOAD must be typed
 
 The output is the data and the errors. --comment adds the explanations that go with the
 values; -v adds the detail (--show then lists every key of a device with its stored IR
@@ -47,10 +49,14 @@ announced before it starts, and the block has to be taken to that end - a read s
 the one thing that makes this remote answer commands and send no data at all until its power is
 cycled (docs/01-protocol.md §6 rule 8). Every read here uses operations 0, 1 and 3 only. Operation
 2, the download, leaves this program through exactly one door - --upload-user-data - and that door
-has three locks: the file must be exactly region 0's size, a fresh complete read of the remote's
-own region 0 must succeed and be saved first (the rollback point), and the word UPLOAD must be
-typed. The frame and the image behind it are not a hypothesis: they are the vendor software's own
-write, captured on 2026-12-13 (docs/15-write-path-captured-2026-12-13.md).
+has four locks: the file must be exactly region 0's size, the remote must answer the vendor's
+arming reads (status, icon index, info, favourites, status) and report device mode 0x00, a fresh
+complete read of the remote's own region 0 must succeed and be saved (the rollback point), and the
+word UPLOAD must be typed. The frame, the image, the arming and the zero-length packet that ends
+the image are not a hypothesis: they are the vendor software's own write, captured on 2026-12-13
+(docs/15-write-path-captured-2026-12-13.md and docs/17-the-write-that-did-not-land-2026-12-13.md)
+- and on that same evening the remote proved that a write without the arming and the ZLP is
+applied only partially, which is why all of it is in the door now.
 """
 
 from __future__ import annotations
@@ -72,7 +78,7 @@ import sys
 import textwrap
 import time
 
-TOOL_VERSION = "1.5.0"          # bump when the output or the backup format changes
+TOOL_VERSION = "1.6.0"          # bump when the output or the backup format changes
 VENDOR_ID = 0x0471
 PRODUCT_ID = 0x2067
 PRODUCT_NAME = "Philips Prestigo SRT9320/10"
@@ -168,6 +174,16 @@ WRITE_ATTEMPTS = 5             # per-packet retries; giving up mid-image strands
 UPLOAD_SPACING = PACKET_SECONDS  # between image packets - the vendor's own overhead (docs/08 §6);
                                # the simulator shrinks this to zero, nothing else may
 UPLOAD_CONFIRM = "UPLOAD"      # the word that must be typed before the write frame leaves
+# The vendor's own write rhythm, captured three times on 2026-12-13 (docs/17 §D): the image goes
+# at ~2.08 ms per packet with a 0.5-1.0 s pause after packet 33 and every 1,023 packets after
+# that - the pause is the remote committing the 64 KiB chunk it just took (flash erase + program)
+# - and the stream ends with a zero-length packet, because 262,144 is a multiple of the 64-byte
+# packet size and without it the remote is left guessing whether the transfer is over. All three
+# captures carry the same pause positions and the ZLP; this tool's first live write (2026-12-13
+# 20:55) had neither the arming reads nor the ZLP and was applied only partially (docs/17 §B).
+CHUNK_PAUSE_AFTER = 33         # 1-based packet number of the first pause, then every ...
+CHUNK_PAUSE_EVERY = 1023       # ... packets (the captures pause at 33, 1056, 2079, 3102)
+CHUNK_PAUSE_SECONDS = 0.7      # the captures' pauses run 493-974 ms, median ~550 ms
 REPLY_WAIT = 3.0               # a command is answered 0.13-0.23 s after the trigger byte, and
                                # 1.34 s when the remote has just finished a long download
 REPLY_LIMIT = 1024             # the longest report the remote has ever been seen to send: the
@@ -4254,6 +4270,53 @@ def cmd_region(args):
 #
 # No header, no trailer, no checksum in the frame: the image is the file, byte for byte. The
 # gates around it are the point of this block - see cmd_upload_user_data.
+#
+# And the frame alone was never the whole story: on 2026-12-13 the first live write of this tool
+# used exactly this frame and was applied only partially by the remote, while the vendor software's
+# own restores of the same shape - captured three times that evening (docs/17) - landed byte for
+# byte. What the vendor's flow has that the first attempt did not: the connect reads that precede
+# the write frame (status, region 6, info, region 2, status), the ~0.5-1.0 s pause every 64 KiB of
+# image, and the zero-length packet that ends the stream. All three are below now.
+
+
+def _arm_for_write(dev, sink):
+    """The vendor software's connect routine, captured ahead of every restore that landed.
+
+    Captures 3-5 of 2026-12-13 (docs/17 §D) all show the same five commands before the write
+    frame - status, region 6 read to the end, info, region 2 read to the end, status - and the
+    two restores that followed it landed byte for byte, where this tool's first live write (no
+    arming reads, no terminating ZLP) was applied only partially (docs/17 §B). The reads are also
+    how the mode byte is checked: byte 0x0C of the self-description read 0x02 while the remote sat
+    in recovery mode and 0x00 in every normal reading of 2026-12-13, and a write sent in that
+    state was ignored outright (22:24, docs/17 §C).
+
+    Returns (identity, None) when the remote is armed and idle, or (identity_or_None, reason)
+    when the write must not go on. Nothing here writes: every step is a read.
+    """
+    if not FRAMED:
+        return None, ("PRESTIGO_FRAMED=0 is set: the framed exchange is off, and the write path "
+                      "is built on it - unset the variable to run --upload-user-data")
+    body = report(dev, sink, OP_STATUS)
+    identity = parse_identity(bytes(body)) if body and len(body) >= 0x0D else None
+    mode = identity.get("device_mode") if identity else None
+    if identity is None:
+        return None, ("the remote did not answer the status command that opens the vendor's "
+                      "connect routine; nothing was written")
+    if mode != 0:
+        return identity, (f"the remote reports device mode {mode:#04x} in its self-description - "
+                          "it is not in its normal state (byte 0x0C read 0x02 while it sat in "
+                          "recovery mode, docs/17 §C) and may ignore the write entirely")
+    for step in (("region 6", 6), ("region 2", 2)):
+        label, region = step
+        if region == 2:
+            report(dev, sink, OP_INFO)          # the vendor's order: status, 6, info, 2, status
+        announced, _rep, taken, dev = region_header(dev, sink, region)
+        if not announced or taken != announced:
+            return identity, (f"the arming read of {label} did not complete ({taken:,} of "
+                              f"{announced:,} bytes); nothing was written - a half-read block "
+                              "strands this remote until its power is cycled (docs/01 §6 rule 8)")
+    report(dev, sink, OP_STATUS)
+    return identity, None
 
 
 def _download_frame(dev, sink, length, dtype):
@@ -4311,7 +4374,8 @@ def _stream_image(dev, blob, meter=None, state=None):
 
     old = signal.signal(signal.SIGINT, _hold)
     sent = 0
-    try:
+    chunk_pause = CHUNK_PAUSE_AFTER   # the vendor's own rhythm (docs/17 §D): a pause after
+    try:                              # packet 33 and every 1,023 packets after that, while the
         for i in range(0, len(blob), WRITE_PACKET):
             chunk = blob[i:i + WRITE_PACKET]
             for attempt in range(WRITE_ATTEMPTS):
@@ -4330,6 +4394,21 @@ def _stream_image(dev, blob, meter=None, state=None):
             if meter:
                 meter.update(sent)
             time.sleep(UPLOAD_SPACING)
+            if i // WRITE_PACKET + 1 == chunk_pause:
+                time.sleep(CHUNK_PAUSE_SECONDS)
+                chunk_pause += CHUNK_PAUSE_EVERY
+        # The captures end the stream with a zero-length packet: the image's length is a multiple
+        # of the 64-byte packet size, so without it the remote is left guessing whether the
+        # transfer is over (docs/17: all three vendor captures send it; the first live write of
+        # this tool did not and was applied only partially). A refusal here is not fatal - the
+        # verification below reads the image back and says what the remote actually holds.
+        try:
+            dev.write(EP_BULK_OUT, b"", 2000)
+        except DeviceGone:
+            raise
+        except Exception as e:
+            debug(f"the terminating zero-length packet was refused ({e}); the verification "
+                  "below will say whether the remote committed the image")
     finally:
         signal.signal(signal.SIGINT, old)
     return sent
@@ -4341,14 +4420,23 @@ def cmd_upload_user_data(args):
     Everything about the frame is captured, not guessed (docs/15-write-path-captured-2026-12-13.md):
     operation 0x02, the length as a little-endian dword in bytes 1-4, data-set type 2 in bytes 5-8,
     the `02 00` acknowledgement, then the image on EP2 OUT as 64-byte packets at the vendor's own
-    spacing. The image is the file itself - on 2026-12-13 the vendor's own restore wrote a region-0
-    file back byte for byte, no header, no trailer.
+    spacing, ending with a zero-length packet. The image is the file itself - on 2026-12-13 the
+    vendor's own restore wrote a region-0 file back byte for byte, no header, no trailer.
+
+    The frame alone is not enough, though: the first live write of this tool (2026-12-13 20:55)
+    used exactly this frame and the remote applied the image only partially - it zeroed the device
+    count, erased IR bank copy 1 and kept parts of its own state (docs/17 §B). The three vendor
+    captures of that evening (docs/17 §D) show what the vendor's flow has that the first attempt
+    did not, and this command now has all of it: the connect reads that arm the remote (status,
+    region 6, info, region 2, status), the mode gate (device mode 0x00 or no write), the ~0.7 s
+    pause every 64 KiB of image, and the terminating zero-length packet.
 
     The gates, in order: the file must be exactly region 0's size (the only length ever seen on
-    the wire); a fresh complete read of the remote's own region 0 must succeed and be saved first
-    (the rollback point); and the word UPLOAD must be typed. After the first image byte leaves,
-    the write cannot be stopped: a half-written image is the one state this program cannot
-    recover from on its own.
+    the wire); the arming reads must complete and the remote must report device mode 0x00; a
+    fresh complete read of the remote's own region 0 must succeed and be saved (the rollback
+    point); and the word UPLOAD must be typed. After the first image byte leaves, the write
+    cannot be stopped: a half-written image is the one state this program cannot recover from on
+    its own. The verification reads region 0 back and, when it differs, says exactly where.
     """
     src = pathlib.Path(args.upload_user_data)
     try:
@@ -4393,6 +4481,17 @@ def _upload_flow(args, dev, blob):
                     "plug it back in and try again")
     sink = {"bulk": bytearray(), "int": bytearray()}
     SESSION["trailing"] = 0
+
+    # 0. the arming: the vendor software's connect routine (status, region 6, info, region 2,
+    #    status) and the mode gate. Captures 3-5 of 2026-12-13 (docs/17 §D): every restore that
+    #    landed byte for byte was preceded by it; this tool's first write skipped it and the
+    #    remote applied the image only partially (docs/17 §B). Read-only - safe to refuse on.
+    say("  arming the remote the way the vendor software does: status, icon index, info,")
+    say("  favourites, status - and checking its mode byte first (docs/17)")
+    identity, why = _arm_for_write(dev, sink)
+    if why:
+        return fail(why, "nothing has been written - the remote must answer the arming reads "
+                         "and report device mode 0x00 before this program will write")
 
     # 1. the rollback point: a fresh, complete read of the remote's own region 0
     say("  reading the remote's region 0 back first - that read is the rollback point")
@@ -4491,11 +4590,45 @@ def _upload_flow(args, dev, blob):
         note(f"  the rollback, if you ever want it:  {rb.resolve()}")
         return 0
     say("  !! the read-back does NOT match the file that was sent")
+    for line in _diff_lines(blob, after):
+        say(line)
     say("     the remote holds something else in region 0 now. Re-check with:")
     say("         --region 0 --out check.bin")
     say("     and, if that confirms it, put the rollback back with:")
     say(f"         --upload-user-data {rb.resolve()}")
     return 1
+
+
+def _diff_lines(sent, got, max_zones=8):
+    """Where two region-0 images differ, in the terms that matter: the zones, their sizes, bytes.
+
+    A mismatch is only actionable when it says what moved - the whole analysis of the degraded
+    write of 2026-12-13 started from exactly this list (docs/17 §B), and the reader should be
+    able to hand it to the user instead. Offsets are file offsets (payload coordinates), the
+    way docs/16 counts them.
+    """
+    n = min(len(sent), len(got))
+    diffs = [i for i in range(n) if sent[i] != got[i]]
+    if len(sent) != len(got):
+        diffs.append(-1)                       # one of them is not 262,144 - say so once
+    if not diffs:
+        return []
+    if diffs[-1] == -1:
+        return [f"     the two images are not the same length ({len(sent):,} vs {len(got):,})"]
+    zones, start, prev = [], diffs[0], diffs[0]
+    for i in diffs[1:]:
+        if i - prev > 64:
+            zones.append((start, prev))
+            start = i
+        prev = i
+    zones.append((start, prev))
+    out = [f"     {len(diffs):,} bytes differ, in {len(zones)} zone(s) (file offsets):"]
+    for lo, hi in sorted(zones, key=lambda z: z[1] - z[0], reverse=True)[:max_zones]:
+        out.append(f"       {lo:>7,}-{hi:<7,}  {hi - lo + 1:>7,} B   sent {sent[lo:hi + 1][:10].hex(' ')}")
+        out.append(f"       {'':>21}        here {got[lo:hi + 1][:10].hex(' ')}")
+    if len(zones) > max_zones:
+        out.append(f"       ... and {len(zones) - max_zones} smaller zone(s)")
+    return out
 
 
 # ---------------------------------------------------------------------- parsing

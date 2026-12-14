@@ -6,6 +6,7 @@ __pycache__/
 # Reverse-engineering material — vendor binaries, USB/network captures,
 # flash dumps and device backups. Kept on disk, never committed.
 /reverse-engineering/
+*.bin
 
 # OS / editor noise
 .DS_Store
